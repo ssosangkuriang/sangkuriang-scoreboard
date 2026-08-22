@@ -1719,24 +1719,31 @@ function LiveScoreboard({ tournament, dqs, events, isOnline, onBack, onLoginRequ
   }, [dqs.length, totalPages, dqPage]);
 
   const calculateNextRace = (offset: number) => {
-      if (!ls.currentEventId) return null;
+      if (!ls.currentEventId || !ls.callRoomEventId) return null;
+      
       let currentEventIdx = events.findIndex((e: any) => e.id === ls.currentEventId);
-      if (currentEventIdx === -1) return null;
+      let callRoomIdx = events.findIndex((e: any) => e.id === ls.callRoomEventId);
+      
+      if (currentEventIdx === -1 || callRoomIdx === -1) return null;
 
-      let currentEvent = events[currentEventIdx];
+      let targetEventIdx = currentEventIdx;
+      let targetEvent = events[targetEventIdx];
       let targetSeries = ls.currentSeries + offset;
 
-      while (targetSeries > currentEvent.totalSeries) {
-          targetSeries -= currentEvent.totalSeries;
-          currentEventIdx++;
-          if (currentEventIdx < events.length) {
-              currentEvent = events[currentEventIdx];
+      while (targetSeries > targetEvent.totalSeries) {
+          targetSeries -= targetEvent.totalSeries;
+          targetEventIdx++;
+          if (targetEventIdx < events.length) {
+              targetEvent = events[targetEventIdx];
           } else {
               return null;
           }
       }
 
-      return { event: currentEvent, series: targetSeries };
+      if (targetEventIdx > callRoomIdx) return null;
+      if (targetEventIdx === callRoomIdx && targetSeries > ls.callRoomSeries) return null;
+
+      return { event: targetEvent, series: targetSeries };
   };
 
   const readyToRace = calculateNextRace(1);
