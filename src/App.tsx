@@ -48,13 +48,20 @@ import type { User } from 'firebase/auth';
 
 import { 
   getFirestore, 
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   collection, 
   doc, 
   addDoc, 
   updateDoc, 
   deleteDoc, 
   onSnapshot,
-  setDoc
+  setDoc,
+  getDoc,
+  getDocs,
+  query,
+  where
 } from 'firebase/firestore';
 
 import { getAnalytics, logEvent } from 'firebase/analytics';
@@ -89,7 +96,16 @@ try {
 
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
-const db = getFirestore(app);
+let db: ReturnType<typeof getFirestore>;
+try {
+  db = initializeFirestore(app, {
+    localCache: persistentLocalCache({
+      tabManager: persistentMultipleTabManager()
+    })
+  });
+} catch {
+  db = getFirestore(app);
+}
 
 let analytics: any = null;
 try {
@@ -636,8 +652,9 @@ export default function App() {
   const [targetLoginRole, setTargetLoginRole] = useState<'master' | 'admin' | 'announcer' | 'callroom' | null>(null);
 
   const [tournaments, setTournaments] = useState<Tournament[]>([]);
-  const [allEvents, setAllEvents] = useState<EventItem[]>([]);
-  const [allDqs, setAllDqs] = useState<DQRecord[]>([]);
+  const [activeEvents, setActiveEvents] = useState<EventItem[]>([]);
+  const [eventsLoadedForId, setEventsLoadedForId] = useState<string | null>(null);
+  const [activeDqs, setActiveDqs] = useState<DQRecord[]>([]);
   
   const [masterPinHash, setMasterPinHash] = useState(MASTER_PIN_HASH);
 
@@ -668,8 +685,6 @@ export default function App() {
   }, []);
 
   const activeTournament = tournaments.find(t => t.id === activeTournamentId);
-  const activeEvents = allEvents.filter(e => e.tournamentId === activeTournamentId).sort((a, b) => a.number - b.number);
-  const activeDqs = allDqs.filter(d => d.tournamentId === activeTournamentId).sort((a, b) => b.createdAt - a.createdAt);
 
   useEffect(() => {
     let wakeLock: any = null;
@@ -716,61 +731,166 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!user) return; 
-    
-    const unsubTournaments = onSnapshot(
-      collection(db, 'artifacts', appId, 'public', 'data', 'tournaments'), 
-      (snapshot) => {
-        setTournaments(snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Tournament)).sort((a,b) => b.createdAt - a.createdAt));
-      }, 
-      (error) => console.warn("Sinkronisasi Tournaments ditunda", error.message)
+    if (!user) return;
+    getDocs(collection(db, 'artifacts', appId, 'public', 'data', 'tournaments'))
+      .then((snapshot) => {
+        setTournaments(
+          snapshot.docs
+            .map(d => ({ id: d.id, ...d.data() } as Tournament))
+            .sort((a, b) => b.createdAt - a.createdAt)
+        );
+      })
+      .catch((error) => console.warn("Sinkronisasi Tournaments ditunda", error.message));
+  }, [user]);
+
+  const activeTournamentStatus = activeTournament?.status;
+  useEffect(() => {
+    if (!user || viewMode !== 'tournament' || !activeTournamentId) return;
+    if (activeTournamentStatus === 'finished' && role === 'public') return;
+
+    const unsubTournament = onSnapshot(
+      doc(db, 'artifacts', appId, 'public', 'data', 'tournaments', activeTournamentId),
+      (docSnap) => {
+        if (!docSnap.exists()) return;
+        const updated = { id: docSnap.id, ...docSnap.data() } as Tournament;
+        setTournaments(prev => {
+          const exists = prev.some(t => t.id === updated.id);
+          return exists ? prev.map(t => (t.id === updated.id ? updated : t)) : [updated, ...prev];
+        });
+      },
+      (error) => console.warn("Sinkronisasi Tournament ditunda", error.message)
     );
 
-    const unsubEvents = onSnapshot(
-      collection(db, 'artifacts', appId, 'public', 'data', 'events'), 
-      (snapshot) => {
-        setAllEvents(snapshot.docs.map(d => ({ id: d.id, ...d.data() } as EventItem)));
-      }, 
-      (error) => console.warn("Sinkronisasi Events ditunda", error.message)
+    return () => unsubTournament();
+  }, [user, viewMode, activeTournamentId, activeTournamentStatus, role]);
+
+  useEffect(() => {
+    const needsDqs =
+      user &&
+      viewMode === 'tournament' &&
+      activeTournamentId &&
+      (activeTournamentStatus === 'live' || activeTournamentStatus === 'paused' || role === 'admin' || role === 'announcer');
+
+    if (!needsDqs) {
+      setActiveDqs([]);
+      return;
+    }
+
+    const dqsQuery = query(
+      collection(db, 'artifacts', appId, 'public', 'data', 'dqs'),
+      where('tournamentId', '==', activeTournamentId)
     );
 
     const unsubDqs = onSnapshot(
-      collection(db, 'artifacts', appId, 'public', 'data', 'dqs'), 
+      dqsQuery,
       (snapshot) => {
-        setAllDqs(snapshot.docs.map(d => ({ id: d.id, ...d.data() } as DQRecord)));
-      }, 
+        setActiveDqs(
+          snapshot.docs
+            .map(d => ({ id: d.id, ...d.data() } as DQRecord))
+            .sort((a, b) => b.createdAt - a.createdAt)
+        );
+      },
       (error) => console.warn("Sinkronisasi DQs ditunda", error.message)
     );
 
-    const unsubSettings = onSnapshot(
-      doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'master'),
-      (docSnap) => {
-        if (docSnap.exists() && docSnap.data().pinHash) {
-          setMasterPinHash(docSnap.data().pinHash);
-        }
-      },
-      (error) => console.warn("Sinkronisasi Settings ditunda", error.message)
+    return () => unsubDqs();
+  }, [user, viewMode, activeTournamentId, activeTournamentStatus, role]);
+
+  useEffect(() => {
+    if (!activeTournamentId) {
+      setActiveEvents([]);
+      setEventsLoadedForId(null);
+      return;
+    }
+    if (eventsLoadedForId && eventsLoadedForId !== activeTournamentId) {
+      setActiveEvents([]);
+      setEventsLoadedForId(null);
+    }
+  }, [activeTournamentId, eventsLoadedForId]);
+
+  useEffect(() => {
+    const isStaff = role === 'admin' || role === 'announcer' || role === 'callroom';
+    if (!user || viewMode !== 'tournament' || !activeTournamentId || !isStaff) return;
+
+    const eventsQuery = query(
+      collection(db, 'artifacts', appId, 'public', 'data', 'events'),
+      where('tournamentId', '==', activeTournamentId)
     );
 
-    return () => { unsubTournaments(); unsubEvents(); unsubDqs(); unsubSettings(); };
-  }, [user]);
+    const unsubEvents = onSnapshot(
+      eventsQuery,
+      (snapshot) => {
+        setActiveEvents(
+          snapshot.docs
+            .map(d => ({ id: d.id, ...d.data() } as EventItem))
+            .sort((a, b) => a.number - b.number)
+        );
+        setEventsLoadedForId(activeTournamentId);
+      },
+      (error) => console.warn("Sinkronisasi Events ditunda", error.message)
+    );
+
+    return () => unsubEvents();
+  }, [user, viewMode, activeTournamentId, role]);
+
+  const loadActiveEvents = async () => {
+    if (!user || !activeTournamentId) return;
+    if (eventsLoadedForId === activeTournamentId) return;
+    try {
+      const eventsQuery = query(
+        collection(db, 'artifacts', appId, 'public', 'data', 'events'),
+        where('tournamentId', '==', activeTournamentId)
+      );
+      const snapshot = await getDocs(eventsQuery);
+      setActiveEvents(
+        snapshot.docs
+          .map(d => ({ id: d.id, ...d.data() } as EventItem))
+          .sort((a, b) => a.number - b.number)
+      );
+      setEventsLoadedForId(activeTournamentId);
+    } catch (error: any) {
+      console.warn("Sinkronisasi Events ditunda", error.message);
+    }
+  };
+
+  useEffect(() => {
+    const needsMasterPin =
+      user &&
+      (targetLoginRole === 'master' || role === 'admin' || viewMode === 'master_dashboard');
+    if (!needsMasterPin) return;
+
+    let cancelled = false;
+    getDoc(doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'master'))
+      .then((docSnap) => {
+        if (!cancelled && docSnap.exists() && docSnap.data().pinHash) {
+          setMasterPinHash(docSnap.data().pinHash);
+        }
+      })
+      .catch((error) => console.warn("Sinkronisasi Settings ditunda", error.message));
+
+    return () => { cancelled = true; };
+  }, [user, targetLoginRole, role, viewMode]);
 
   // --- ACTIONS ---
   const handleCreateTournament = async (data: Partial<Tournament>) => {
     if (!user) return;
-    await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'tournaments'), {
-      ...data, status: 'upcoming', liveState: DEFAULT_LIVE_STATE, createdAt: Date.now()
-    });
+    const payload = {
+      ...data, status: 'upcoming' as const, liveState: DEFAULT_LIVE_STATE, createdAt: Date.now()
+    };
+    const docRef = await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'tournaments'), payload);
+    setTournaments(prev => [{ id: docRef.id, ...(payload as Omit<Tournament, 'id'>) }, ...prev]);
   };
 
   const handleUpdateTournament = async (id: string, data: Partial<Tournament>) => {
     if (!user) return;
     await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'tournaments', id), data);
+    setTournaments(prev => prev.map(t => (t.id === id ? { ...t, ...data } : t)));
   };
 
   const handleDeleteTournament = async (id: string) => {
     if (!user) return;
     await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'tournaments', id));
+    setTournaments(prev => prev.filter(t => t.id !== id));
   };
 
   const handleResetTournament = async (id: string, dqIds: string[]) => {
@@ -862,7 +982,9 @@ export default function App() {
           onLogout={() => { setRole(null); setViewMode('global'); }}
           onChangeMasterPin={async (newPin: string) => {
             if (user) {
-              await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'master'), { pinHash: simpleHash(newPin) });
+              const newHash = simpleHash(newPin);
+              await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'master'), { pinHash: newHash });
+              setMasterPinHash(newHash);
               alert('PIN Superuser berhasil diperbarui!');
             }
           }}
@@ -875,6 +997,7 @@ export default function App() {
           {role === 'public' ? (
             <TournamentPublicView 
               tournament={activeTournament} dqs={activeDqs} events={activeEvents} isOnline={isOnline}
+              onLoadEvents={loadActiveEvents}
               onBack={() => { setActiveTournamentId(null); setViewMode('global'); }}
               onLoginRequest={() => { setRole(null); }}
               lang={lang} setLang={setLang} t={t}
@@ -1444,7 +1567,7 @@ function MasterDashboard({ tournaments, onCreate, onEdit, onDelete, onLogout, on
   );
 }
 
-function TournamentPublicView({ tournament, dqs, events, isOnline, onBack, onLoginRequest, lang, setLang, t }: any) {
+function TournamentPublicView({ tournament, dqs, events, onLoadEvents, isOnline, onBack, onLoginRequest, lang, setLang, t }: any) {
   const [timeLeft, setTimeLeft] = useState({ days: 0, hours: 0, minutes: 0, seconds: 0 });
   const [showPdf, setShowPdf] = useState(false);
   const [showResultsList, setShowResultsList] = useState(false);
@@ -1498,7 +1621,7 @@ function TournamentPublicView({ tournament, dqs, events, isOnline, onBack, onLog
   }, [tournament.eventDate, tournament.status, tournament.liveState?.pauseUntil]);
 
   if (tournament.status === 'live') {
-    return <LiveScoreboard tournament={tournament} dqs={dqs} events={events} isOnline={isOnline} onBack={onBack} onLoginRequest={onLoginRequest} lang={lang} setLang={setLang} t={t} />;
+    return <LiveScoreboard tournament={tournament} dqs={dqs} events={events} onLoadEvents={onLoadEvents} isOnline={isOnline} onBack={onBack} onLoginRequest={onLoginRequest} lang={lang} setLang={setLang} t={t} />;
   }
 
   const isFinished = tournament.status === 'finished';
@@ -1539,7 +1662,7 @@ function TournamentPublicView({ tournament, dqs, events, isOnline, onBack, onLog
           </button>
 
           {(tournament.status === 'paused' || isFinished) && (
-            <button onClick={() => setShowResultsList(true)} className="w-9 h-9 sm:w-auto sm:h-auto sm:px-3 sm:py-1.5 flex items-center justify-center bg-blue-600 hover:bg-blue-500 text-white rounded-xl transition shadow-md" title={t[lang].btn_results}>
+            <button onClick={() => { setShowResultsList(true); onLoadEvents?.(); }} className="w-9 h-9 sm:w-auto sm:h-auto sm:px-3 sm:py-1.5 flex items-center justify-center bg-blue-600 hover:bg-blue-500 text-white rounded-xl transition shadow-md" title={t[lang].btn_results}>
               <FileText size={18} className="sm:w-4 sm:h-4" /> <span className="hidden sm:inline sm:ml-1.5 text-xs font-bold">{t[lang].btn_results}</span>
             </button>
           )}
@@ -1686,7 +1809,7 @@ function TournamentPublicView({ tournament, dqs, events, isOnline, onBack, onLog
  );
 }
 
-function LiveScoreboard({ tournament, dqs, events, isOnline, onBack, onLoginRequest, lang, setLang, t }: any) {
+function LiveScoreboard({ tournament, dqs, events, onLoadEvents, isOnline, onBack, onLoginRequest, lang, setLang, t }: any) {
   const ls = tournament.liveState || DEFAULT_LIVE_STATE;
   
   const [dqPage, setDqPage] = useState(1);
@@ -1778,7 +1901,7 @@ function LiveScoreboard({ tournament, dqs, events, isOnline, onBack, onLoginRequ
                   <span className="font-bold text-xs hidden sm:inline sm:ml-1.5">{lang === 'id' ? 'ID' : 'EN'}</span>
                 </button>
 
-                <button onClick={() => setShowResultsList(true)} className="w-9 h-9 sm:w-auto sm:h-auto sm:px-3 sm:py-1.5 flex items-center justify-center bg-blue-600 hover:bg-blue-500 text-white rounded-xl transition shadow-md" title={t[lang].btn_results}>
+                <button onClick={() => { setShowResultsList(true); onLoadEvents?.(); }} className="w-9 h-9 sm:w-auto sm:h-auto sm:px-3 sm:py-1.5 flex items-center justify-center bg-blue-600 hover:bg-blue-500 text-white rounded-xl transition shadow-md" title={t[lang].btn_results}>
                     <FileText size={18} className="sm:w-4 sm:h-4" /> <span className="text-xs font-bold hidden sm:inline sm:ml-1.5">{t[lang].btn_results}</span>
                 </button>
                 <button onClick={onBack} className="w-9 h-9 sm:w-auto sm:h-auto sm:px-3 sm:py-1.5 flex items-center justify-center bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl transition border border-slate-700" title={t[lang].btn_home}>
