@@ -59,10 +59,13 @@ import {
   onSnapshot,
   setDoc,
   getDoc,
-  getDocs,
-  query,
-  where
-} from 'firebase/firestore';
+    getDocs,
+    getDocsFromServer,
+    query,
+    where,
+    limit,
+    getDocFromServer
+  } from 'firebase/firestore';
 
 import { getAnalytics, logEvent } from 'firebase/analytics';
 
@@ -163,6 +166,16 @@ const MASTER_PIN_HASH = "1450575459";
 const t = {
   id: {
     connecting: "Menghubungkan ke Server...",
+    err_not_connected: "Belum terhubung ke server. Tunggu sebentar lalu coba simpan lagi.",
+    err_create_failed: "Gagal menyimpan lomba: ",
+    err_created_ok: "Lomba berhasil dibuat.",
+    err_save_failed: "Gagal menyimpan perubahan: ",
+    err_delete_failed: "Gagal menghapus: ",
+    err_auth_required: "Sesi login tidak valid. Muat ulang halaman lalu coba lagi.",
+    err_write_not_persisted: "Server tidak menerima perubahan (kemungkinan izin Firestore menolak). Data tidak tersimpan — hubungi admin.",
+    err_write_unverified: "Perubahan mungkin tersimpan, tetapi belum bisa diverifikasi ke server karena kuota baca Firestore habis. Cek ulang setelah kuota pulih sebelum menganggapnya gagal.",
+    err_timeout: "Operasi {op} tidak merespons dalam 20 detik. Kemungkinan server Firestore tidak bisa dihubungi atau kuota habis — perubahan TIDAK tersimpan. Coba lagi.",
+    err_quota: "Server Firestore sedang membatasi permintaan (kuota/rate limit). Data yang tampil bisa jadi belum terbaru — coba muat ulang beberapa saat lagi.",
     title_swimming_portal: "Portal Kejuaraan",
     subtitle_swimming_portal: "Pilih kompetisi untuk melihat Live Scoreboard & Jadwal",
     status_live: "Sedang Berlangsung",
@@ -250,6 +263,9 @@ const t = {
     col_series: "Seri",
     col_results: "Hasil",
     col_action: "Aksi",
+    col_category: "Jenis",
+    cat_all: "Semua",
+    cat_hint: "Selam = fin/surface/apnea. Acara lain dihitung renang.",
     results_available: "HASIL TERSEDIA",
     status_yes: "ADA",
     status_empty: "KOSONG",
@@ -286,6 +302,16 @@ const t = {
   },
   en: {
     connecting: "Connecting to Server...",
+    err_not_connected: "Not connected to the server yet. Wait a moment and save again.",
+    err_create_failed: "Failed to save competition: ",
+    err_created_ok: "Competition created successfully.",
+    err_save_failed: "Failed to save changes: ",
+    err_delete_failed: "Failed to delete: ",
+    err_auth_required: "Login session is invalid. Reload the page and try again.",
+    err_write_not_persisted: "The server did not accept the change (Firestore rules likely rejected it). Nothing was saved — contact the admin.",
+    err_write_unverified: "The change may have been saved, but it could not be verified against the server because the Firestore read quota is exhausted. Re-check after the quota resets before assuming it failed.",
+    err_timeout: "The {op} operation did not respond within 20 seconds. The Firestore backend is likely unreachable or over quota — the change was NOT saved. Please try again.",
+    err_quota: "Firestore is throttling requests (quota/rate limit). Data shown may be out of date — reload again in a moment.",
     title_swimming_portal: "Championship Portal",
     subtitle_swimming_portal: "Select a competition to view Live Scoreboard & Schedule",
     status_live: "Live Now",
@@ -373,6 +399,9 @@ const t = {
     col_series: "Heat",
     col_results: "Results",
     col_action: "Action",
+    col_category: "Type",
+    cat_all: "All",
+    cat_hint: "Finswim = fin/surface/apnea. Other events count as swimming.",
     results_available: "RESULTS AVAILABLE",
     status_yes: "YES",
     status_empty: "EMPTY",
@@ -625,7 +654,8 @@ type Tournament = {
   createdAt: number;
 };
 
-type EventItem = { id: string; tournamentId: string; number: number; name: string; totalSeries: number; resultUrl?: string; };
+type EventCategory = 'renang' | 'selam';
+type EventItem = { id: string; tournamentId: string; number: number; name: string; totalSeries: number; resultUrl?: string; category?: EventCategory; };
 type DQRecord = { id: string; tournamentId: string; eventNumber: number; series: number; lane: number; reason: string; timestamp: string; createdAt: number; };
 
 type HistoryRecord = {
@@ -637,6 +667,40 @@ type HistoryRecord = {
 const DEFAULT_LIVE_STATE: LiveState = {
   currentEventId: null, currentSeries: 1, callRoomEventId: null, callRoomSeries: 1, lastUpdate: '-', callRoomLastUpdate: '-'
 };
+
+// Presence tanpa heartbeat: dokumen dianggap aktif selama 2 jam sejak terakhir ditulis.
+// Tanpa ini, dokumen dari tab yang crash/HP mati akan menumpuk dan ikut terhitung sebagai penonton.
+const PRESENCE_TTL_MS = 2 * 60 * 60 * 1000;
+
+// --- KATEGORI ACARA: RENANG vs SELAM (FINSWIMMING) ---
+// Nama acara satu-satunya sinyal yang tersedia, jadi kata kunci selam yang menentukan.
+// Fallback: sportType turnamen, sehingga lomba selam tetap benar walau nama acara tidak menyebut fin.
+const SELAM_PATTERN = /脚蹼|fin(s)?wimming|bi[- ]?fins|mono[- ]?fin|surface|apnea|snorkel|underwater|\bselam\b|\bfins\b/i;
+
+const detectEventCategory = (name?: string): EventCategory | null => (name && SELAM_PATTERN.test(name) ? 'selam' : null);
+
+const eventCategory = (ev: any, sportType?: string): EventCategory => {
+  if (ev?.category === 'selam' || ev?.category === 'renang') return ev.category;
+  return detectEventCategory(ev?.name) ?? (sportType === 'Selam' ? 'selam' : 'renang');
+};
+
+const CATEGORY_BADGE_LIGHT: Record<EventCategory, string> = {
+  renang: 'bg-blue-50 text-blue-700 border-blue-200',
+  selam: 'bg-emerald-50 text-emerald-700 border-emerald-200'
+};
+const CATEGORY_BADGE_DARK: Record<EventCategory, string> = {
+  renang: 'bg-blue-500/20 text-blue-200 border-blue-400/40',
+  selam: 'bg-emerald-500/20 text-emerald-200 border-emerald-400/40'
+};
+
+function CategoryBadge({ category, dark = false, lang = 'id', className = '' }: { category: EventCategory; dark?: boolean; lang?: LangType; className?: string }) {
+  const label = category === 'selam' ? (lang === 'id' ? 'Selam' : 'Finswim') : (lang === 'id' ? 'Renang' : 'Swim');
+  return (
+    <span className={`inline-flex items-center border rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider leading-none align-middle whitespace-nowrap ${(dark ? CATEGORY_BADGE_DARK : CATEGORY_BADGE_LIGHT)[category]} ${className}`}>
+      {label}
+    </span>
+  );
+}
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
@@ -652,6 +716,7 @@ export default function App() {
   const [targetLoginRole, setTargetLoginRole] = useState<'master' | 'admin' | 'announcer' | 'callroom' | null>(null);
 
   const [tournaments, setTournaments] = useState<Tournament[]>([]);
+  const [loadError, setLoadError] = useState('');
   const [activeEvents, setActiveEvents] = useState<EventItem[]>([]);
   const [eventsLoadedForId, setEventsLoadedForId] = useState<string | null>(null);
   const [activeDqs, setActiveDqs] = useState<DQRecord[]>([]);
@@ -662,24 +727,25 @@ export default function App() {
     const sessionId = Math.random().toString(36).substring(2, 15) + Date.now().toString(36);
     const presenceRef = doc(db, 'artifacts', appId, 'public', 'data', 'presence', sessionId);
 
-    const updatePresence = async () => {
-        try { 
-          await setDoc(presenceRef, { lastSeen: Date.now() }); 
-          if (analytics) {
-            logEvent(analytics, 'heartbeat_ping', { app_id: appId });
-          }
-        } catch(e){}
+    // Tidak ada heartbeat. Dokumen presence ditulis SEKALI saat tab dibuka
+    // (disegarkan saat tab kembali terlihat) dan dihapus saat tab ditutup.
+    // Sebelumnya tiap tab menulis 1 dokumen per menit — itu 99,7% dari seluruh write.
+    const writePresence = () => {
+        if (document.hidden) return;
+        setDoc(presenceRef, { lastSeen: Date.now() }).catch(() => {});
     };
 
-    updatePresence();
-    const interval = setInterval(updatePresence, 60000); 
+    writePresence();
+    document.addEventListener('visibilitychange', writePresence);
 
     const cleanup = () => { deleteDoc(presenceRef).catch(()=>{}); };
+    window.addEventListener('pagehide', cleanup);
     window.addEventListener('beforeunload', cleanup);
 
     return () => {
-        clearInterval(interval);
+        document.removeEventListener('visibilitychange', writePresence);
         cleanup();
+        window.removeEventListener('pagehide', cleanup);
         window.removeEventListener('beforeunload', cleanup);
     }
   }, []);
@@ -731,17 +797,34 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!user) return;
-    getDocs(collection(db, 'artifacts', appId, 'public', 'data', 'tournaments'))
-      .then((snapshot) => {
+      if (!user) return;
+      const tournamentsRef = collection(db, 'artifacts', appId, 'public', 'data', 'tournaments');
+      const applyDocs = (docs: any[]) => {
         setTournaments(
-          snapshot.docs
+          docs
             .map(d => ({ id: d.id, ...d.data() } as Tournament))
-            .sort((a, b) => b.createdAt - a.createdAt)
+            // createdAt bisa absen di dokumen lama -> NaN membuat urutan acak.
+            .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
         );
-      })
-      .catch((error) => console.warn("Sinkronisasi Tournaments ditunda", error.message));
-  }, [user]);
+      };
+
+      // persistentLocalCache membuat getDocs selalu "berhasil" dari cache, sehingga data basi
+      // dan kegagalan server (mis. kuota habis) tidak pernah terlihat. Baca server lebih dulu.
+      getDocsFromServer(tournamentsRef)
+        .then((snapshot) => {
+          setLoadError('');
+          applyDocs(snapshot.docs);
+        })
+        .catch((error) => {
+          console.error("Gagal memuat daftar lomba dari server:", error);
+          const code = String(error?.code || '');
+          const msg = String(error?.message || error);
+          const isQuota = code.includes('resource-exhausted') || /quota/i.test(msg);
+          setLoadError(isQuota ? t[lang].err_quota : msg);
+          // Tampilkan data cache supaya aplikasi tetap bisa dipakai, tapi statusnya jelas.
+          return getDocs(tournamentsRef).then((snap) => applyDocs(snap.docs)).catch(() => {});
+        });
+    }, [user, lang]);
 
   const activeTournamentStatus = activeTournament?.status;
   useEffect(() => {
@@ -755,7 +838,9 @@ export default function App() {
         const updated = { id: docSnap.id, ...docSnap.data() } as Tournament;
         setTournaments(prev => {
           const exists = prev.some(t => t.id === updated.id);
-          return exists ? prev.map(t => (t.id === updated.id ? updated : t)) : [updated, ...prev];
+          if (exists) return prev.map(t => (t.id === updated.id ? updated : t));
+          // Dokumen baru: sisipkan lalu urutkan ulang agar posisinya konsisten.
+          return [updated, ...prev].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
         });
       },
       (error) => console.warn("Sinkronisasi Tournament ditunda", error.message)
@@ -872,26 +957,69 @@ export default function App() {
   }, [user, targetLoginRole, role, viewMode]);
 
   // --- ACTIONS ---
-  const handleCreateTournament = async (data: Partial<Tournament>) => {
-    if (!user) return;
-    const payload = {
-      ...data, status: 'upcoming' as const, liveState: DEFAULT_LIVE_STATE, createdAt: Date.now()
+    // Operasi Firestore bisa menggantung tanpa batas saat backend tidak merespons
+    // (kuota habis / jaringan diblokir), dan dengan persistentLocalCache hasilnya
+    // tampak "sukses" tapi tidak pernah tersimpan. Batas waktu membuat kegagalan terlihat.
+    const withTimeout = <T,>(p: Promise<T>, label: string): Promise<T> => {
+      const ms = 20000;
+      return new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(t[lang].err_timeout.replace('{op}', label))), ms);
+        p.then(
+          (v) => { clearTimeout(timer); resolve(v); },
+          (e) => { clearTimeout(timer); reject(e); }
+        );
+      });
     };
-    const docRef = await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'tournaments'), payload);
-    setTournaments(prev => [{ id: docRef.id, ...(payload as Omit<Tournament, 'id'>) }, ...prev]);
-  };
 
-  const handleUpdateTournament = async (id: string, data: Partial<Tournament>) => {
-    if (!user) return;
-    await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'tournaments', id), data);
-    setTournaments(prev => prev.map(t => (t.id === id ? { ...t, ...data } : t)));
-  };
+    // Firestore memakai persistentLocalCache, sehingga addDoc/updateDoc/deleteDoc
+    // resolve dari cache lokal lebih dulu (optimistic write) walau server belum menerima.
+    // Tanpa verifikasi ini, perubahan tampil di UI lalu hilang setelah reload.
+    // getDocFromServer memaksa baca dari server: kalau dokumen tidak ada di sana, write dianggap gagal.
+    const confirmOnServer = async (docRef: any, expectExists: boolean) => {
+      let snap: any;
+      try {
+        snap = await withTimeout(getDocFromServer(docRef), 'verifikasi');
+      } catch (err: any) {
+        const code = String(err?.code || '');
+        const msg = String(err?.message || err);
+        if (code.includes('resource-exhausted') || /quota/i.test(msg)) {
+          throw new Error(t[lang].err_write_unverified);
+        }
+        throw err;
+      }
+      if (expectExists && !snap.exists()) throw new Error(t[lang].err_write_not_persisted);
+      if (!expectExists && snap.exists()) throw new Error(t[lang].err_write_not_persisted);
+    };
 
-  const handleDeleteTournament = async (id: string) => {
-    if (!user) return;
-    await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'tournaments', id));
-    setTournaments(prev => prev.filter(t => t.id !== id));
-  };
+    const handleCreateTournament = async (data: Partial<Tournament>) => {
+      if (!user) throw new Error(t[lang].err_not_connected);
+      const payload = {
+        ...data, status: 'upcoming' as const, liveState: DEFAULT_LIVE_STATE, createdAt: Date.now()
+      };
+      const docRef = await withTimeout(
+        addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'tournaments'), payload),
+        'simpan'
+      );
+      await confirmOnServer(docRef, true);
+      setTournaments(prev => [{ id: docRef.id, ...(payload as Omit<Tournament, 'id'>) }, ...prev]);
+      return docRef.id;
+    };
+
+    const handleUpdateTournament = async (id: string, data: Partial<Tournament>) => {
+      if (!user) throw new Error(t[lang].err_not_connected);
+      const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'tournaments', id);
+      await withTimeout(updateDoc(docRef, data), 'simpan');
+      await confirmOnServer(docRef, true);
+      setTournaments(prev => prev.map(t => (t.id === id ? { ...t, ...data } : t)));
+    };
+
+    const handleDeleteTournament = async (id: string) => {
+      if (!user) throw new Error(t[lang].err_not_connected);
+      const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'tournaments', id);
+      await withTimeout(deleteDoc(docRef), 'hapus');
+      await confirmOnServer(docRef, false);
+      setTournaments(prev => prev.filter(t => t.id !== id));
+    };
 
   const handleResetTournament = async (id: string, dqIds: string[]) => {
     if (!user) return;
@@ -974,8 +1102,9 @@ export default function App() {
       )}
 
       {viewMode === 'master_dashboard' && role === 'master' && (
-        <MasterDashboard 
+        <MasterDashboard
           tournaments={tournaments}
+          loadError={loadError}
           onCreate={handleCreateTournament}
           onEdit={(id: string) => { setActiveTournamentId(id); setRole('admin'); setViewMode('tournament'); }}
           onDelete={handleDeleteTournament}
@@ -1273,7 +1402,7 @@ const CustomLineChart = ({ data }: { data: {time: string, viewers: number}[] }) 
   );
 };
 
-function MasterDashboard({ tournaments, onCreate, onEdit, onDelete, onLogout, onChangeMasterPin, lang, t }: any) {
+function MasterDashboard({ tournaments, loadError, onCreate, onEdit, onDelete, onLogout, onChangeMasterPin, lang, t }: any) {
   const [activeTab, setActiveTab] = useState<'analytics' | 'manage'>('analytics');
   const [showCreate, setShowCreate] = useState(false);
   const [form, setForm] = useState({ title: '', venue: '', eventDate: '', endDate: '', sportType: 'Renang', adminPin: '1234', announcerPin: '1234', callroomPin: '1234' });
@@ -1288,9 +1417,16 @@ function MasterDashboard({ tournaments, onCreate, onEdit, onDelete, onLogout, on
   const [historyData, setHistoryData] = useState<HistoryRecord[]>([]);
 
   useEffect(() => {
-     const unsubPresence = onSnapshot(collection(db, 'artifacts', appId, 'public', 'data', 'presence'), (snap) => {
+     // Tanpa heartbeat, "masih di sini" hanya bisa ditebak dari kapan dokumen terakhir ditulis.
+     // Query dibatasi ke 2 jam terakhir supaya tumpukan dokumen hantu tidak ikut terbaca.
+     const cutoff = Date.now() - PRESENCE_TTL_MS;
+     const presenceQuery = query(
+       collection(db, 'artifacts', appId, 'public', 'data', 'presence'),
+       where('lastSeen', '>', cutoff)
+     );
+     const unsubPresence = onSnapshot(presenceQuery, (snap) => {
          const now = Date.now();
-         const activeCount = snap.docs.map(d => d.data()).filter(d => now - d.lastSeen < 90000).length;
+         const activeCount = snap.docs.length;
          setLiveViewers(activeCount);
          
          setHistoryData(prev => {
@@ -1318,6 +1454,32 @@ function MasterDashboard({ tournaments, onCreate, onEdit, onDelete, onLogout, on
      }
   }, [liveViewers, peakStats.peak]);
 
+  useEffect(() => {
+     // Membersihkan dokumen presence yang sudah lewat TTL. Dilakukan bertahap (500 per batch)
+     // supaya tumpukan lama (puluhan ribu) tidak dibaca sekaligus.
+     let stopped = false;
+     const sweepStalePresence = async () => {
+         try {
+             for (let round = 0; round < 20 && !stopped; round++) {
+                 const stale = await getDocs(
+                     query(
+                       collection(db, 'artifacts', appId, 'public', 'data', 'presence'),
+                       where('lastSeen', '<', Date.now() - PRESENCE_TTL_MS),
+                       limit(500)
+                     )
+                 );
+                 if (stale.empty) break;
+                 await Promise.all(stale.docs.map(d => deleteDoc(d.ref).catch(() => {})));
+                 if (stale.size < 500) break;
+             }
+         } catch (e) { /* diamkan: pembersihan bersifat best-effort */ }
+     };
+
+     sweepStalePresence();
+     const sweeper = setInterval(sweepStalePresence, 5 * 60 * 1000);
+     return () => { stopped = true; clearInterval(sweeper); };
+  }, []);
+
   const handleDownloadReport = () => {
     const reportData = [
       ["Sangkuriang Swim Organizer - Analytics Report"],
@@ -1340,14 +1502,28 @@ function MasterDashboard({ tournaments, onCreate, onEdit, onDelete, onLogout, on
     document.body.removeChild(link);
   };
 
-  const handleCreate = (e: any) => {
+  const [creating, setCreating] = useState(false);
+  const [formError, setFormError] = useState('');
+
+  const handleCreate = async (e: any) => {
     e.preventDefault();
-    onCreate({
-      title: form.title, venue: form.venue, eventDate: new Date(form.eventDate).toISOString(), endDate: form.endDate ? new Date(form.endDate).toISOString() : new Date(form.eventDate).toISOString(), resultUrl: '',
-      sportType: form.sportType as 'Renang' | 'Selam',
-      pins: { admin: simpleHash(form.adminPin), announcer: simpleHash(form.announcerPin), callroom: simpleHash(form.callroomPin) }
-    });
-    setShowCreate(false);
+    if (creating) return;
+    setCreating(true);
+    setFormError('');
+    try {
+      await onCreate({
+        title: form.title, venue: form.venue, eventDate: new Date(form.eventDate).toISOString(), endDate: form.endDate ? new Date(form.endDate).toISOString() : new Date(form.eventDate).toISOString(), resultUrl: '',
+        sportType: form.sportType as 'Renang' | 'Selam',
+        pins: { admin: simpleHash(form.adminPin), announcer: simpleHash(form.announcerPin), callroom: simpleHash(form.callroomPin) }
+      });
+      // Hanya tutup form setelah write benar-benar berhasil.
+      setShowCreate(false);
+      setForm({ title: '', venue: '', eventDate: '', endDate: '', sportType: 'Renang', adminPin: '1234', announcerPin: '1234', callroomPin: '1234' });
+    } catch (err: any) {
+      setFormError((err?.message || String(err)));
+    } finally {
+      setCreating(false);
+    }
   };
 
   const handleUpdatePin = (e: any) => {
@@ -1379,6 +1555,11 @@ function MasterDashboard({ tournaments, onCreate, onEdit, onDelete, onLogout, on
       </header>
       
       <main className="max-w-6xl mx-auto p-4 sm:p-6 py-8">
+         {loadError && (
+            <div className="mb-6 bg-red-50 border border-red-200 text-red-700 text-sm rounded-lg p-4 font-semibold">
+               Gagal memuat daftar lomba: {loadError}
+            </div>
+         )}
          {/* TAB SWITCHER */}
          <div className="flex justify-center mb-8">
             <div className="bg-white p-1.5 rounded-xl flex gap-1 border border-slate-200 shadow-sm overflow-x-auto max-w-full">
@@ -1496,9 +1677,16 @@ function MasterDashboard({ tournaments, onCreate, onEdit, onDelete, onLogout, on
                           <div><label className="block text-xs font-bold text-slate-500 mb-1">PIN Call Room</label><input required type="text" value={form.callroomPin} onChange={e=>setForm({...form, callroomPin: e.target.value})} className="w-full p-2 border rounded bg-slate-50" /></div>
                        </div>
                       <div className="md:col-span-2 flex justify-end gap-2 border-t pt-4">
-                          <button type="button" onClick={()=>setShowCreate(false)} className="px-6 py-2 rounded text-slate-500 hover:bg-slate-100 font-bold">Batal</button>
-                          <button type="submit" className="px-8 py-2 rounded bg-blue-600 text-white font-bold shadow-lg">SIMPAN & BUAT LOMBA</button>
+                          <button type="button" onClick={()=>{setShowCreate(false); setFormError('');}} className="px-6 py-2 rounded text-slate-500 hover:bg-slate-100 font-bold">Batal</button>
+                          <button type="submit" disabled={creating} className="px-8 py-2 rounded bg-blue-600 text-white font-bold shadow-lg disabled:opacity-50 disabled:cursor-not-allowed">
+                            {creating ? t[lang].connecting : 'SIMPAN & BUAT LOMBA'}
+                          </button>
                       </div>
+                      {formError && (
+                        <div className="md:col-span-2 bg-red-50 border border-red-200 text-red-700 text-sm rounded-lg p-3 font-semibold">
+                          {t[lang].err_create_failed}{formError}
+                        </div>
+                      )}
                     </form>
                  )}
 
@@ -1555,9 +1743,13 @@ function MasterDashboard({ tournaments, onCreate, onEdit, onDelete, onLogout, on
             <p className="text-sm text-slate-500 mb-6 leading-relaxed">Tindakan ini permanen dan tidak dapat dibatalkan. Seluruh data acara dan diskualifikasi pada lomba ini akan ikut terhapus.</p>
             <div className="flex gap-3">
               <button onClick={() => setDeleteId(null)} className="flex-1 bg-slate-100 hover:bg-slate-200 text-slate-700 py-3 rounded-xl font-bold transition">Batal</button>
-              <button onClick={() => {
-                onDelete(deleteId);
-                setDeleteId(null);
+              <button onClick={async () => {
+                try {
+                  await onDelete(deleteId);
+                  setDeleteId(null);
+                } catch (err: any) {
+                  alert(t[lang].err_delete_failed + (err?.message || String(err)));
+                }
               }} className="flex-1 bg-red-600 text-white py-3 rounded-xl font-bold hover:bg-red-700 transition shadow-lg">Ya, Hapus</button>
             </div>
           </div>
@@ -1750,7 +1942,7 @@ function TournamentPublicView({ tournament, dqs, events, onLoadEvents, isOnline,
                   {events.map((ev: any, idx: number) => (
                     <tr key={ev.id} className={`border-b border-slate-100 ${idx % 2 === 0 ? 'bg-white' : 'bg-slate-50'}`}>
                       <td className="p-3 sm:p-4 font-bold text-slate-800 w-10 sm:w-12">{ev.number}</td>
-                      <td className="p-3 sm:p-4 font-semibold text-slate-700">{ev.name}</td>
+                      <td className="p-3 sm:p-4 font-semibold text-slate-700"><span className="flex items-center gap-2">{ev.name}<CategoryBadge category={eventCategory(ev, tournament.sportType)} lang={lang} /></span></td>
                       <td className="p-3 sm:p-4 text-right w-24 sm:w-32">
                         {ev.resultUrl ? (
                           <button onClick={() => setShowPdfUrl(ev.resultUrl)} className="bg-blue-600 hover:bg-blue-700 text-white px-2 sm:px-4 py-1.5 sm:py-2 rounded-lg font-bold text-[10px] sm:text-xs shadow-sm transition whitespace-nowrap">{t[lang].view_result}</button>
@@ -1941,8 +2133,11 @@ function LiveScoreboard({ tournament, dqs, events, onLoadEvents, isOnline, onBac
                 </div>
 
                 {/* Nama Acara Call Room */}
-                <div className="relative z-10 w-full bg-slate-950/80 border-t border-slate-800 py-2 sm:py-3 px-4 text-center">
-                    <p className="text-slate-200 text-sm sm:text-base md:text-lg font-bold tracking-widest uppercase line-clamp-1">{ls.callRoomEventName || t[lang].waiting}</p>
+                <div className="relative z-10 w-full bg-slate-950/80 border-t border-slate-800 py-2 sm:py-3 px-4">
+                    <div className="flex items-center justify-center gap-2">
+                        {ls.callRoomEventName && <CategoryBadge category={eventCategory(events.find((e: any) => e.id === ls.callRoomEventId) || { name: ls.callRoomEventName }, tournament.sportType)} dark lang={lang} />}
+                        <p className="text-slate-200 text-sm sm:text-base md:text-lg font-bold tracking-widest uppercase line-clamp-1">{ls.callRoomEventName || t[lang].waiting}</p>
+                    </div>
                 </div>
 
                 {/* Baris Antrean di bawah Panel Call Room: In The Next & Ready To Race */}
@@ -2004,8 +2199,11 @@ function LiveScoreboard({ tournament, dqs, events, onLoadEvents, isOnline, onBac
                 </div>
 
                 {/* Nama Acara Live di bawah */}
-                <div className="relative z-10 w-full bg-slate-100 border-t border-slate-200 py-3 sm:py-4 px-4 text-center mt-auto">
-                    <p className="text-slate-800 text-sm sm:text-base md:text-lg font-bold tracking-widest uppercase line-clamp-1">{ls.currentEventName || t[lang].waiting}</p>
+                <div className="relative z-10 w-full bg-slate-100 border-t border-slate-200 py-3 sm:py-4 px-4 mt-auto">
+                    <div className="flex items-center justify-center gap-2">
+                        {ls.currentEventName && <CategoryBadge category={eventCategory(events.find((e: any) => e.id === ls.currentEventId) || { name: ls.currentEventName }, tournament.sportType)} lang={lang} />}
+                        <p className="text-slate-800 text-sm sm:text-base md:text-lg font-bold tracking-widest uppercase line-clamp-1">{ls.currentEventName || t[lang].waiting}</p>
+                    </div>
                 </div>
             </div>
         </div>
@@ -2030,7 +2228,10 @@ function LiveScoreboard({ tournament, dqs, events, onLoadEvents, isOnline, onBac
                         <div className="flex flex-col">
                             {currentDqs.map((dq: any, idx: number) => (
                                 <div key={dq.id} className={`flex text-[10px] sm:text-sm md:text-base lg:text-xl py-2 sm:py-3 md:py-5 px-2 sm:px-3 md:px-6 border-b border-slate-100 items-center ${idx % 2 === 0 ? 'bg-white' : 'bg-slate-50'}`}>
-                                    <div className="w-10 sm:w-16 md:w-20 font-bold text-slate-800 text-center shrink-0">{dq.eventNumber}</div>
+                                    <div className="w-10 sm:w-16 md:w-20 font-bold text-slate-800 text-center shrink-0">
+                                        <div>{dq.eventNumber}</div>
+                                        <CategoryBadge category={eventCategory(events.find((e: any) => String(e.number) === String(dq.eventNumber)) || {}, tournament.sportType)} lang={lang} className="hidden sm:inline-flex mt-1" />
+                                    </div>
                                     <div className="w-8 sm:w-16 md:w-20 text-center text-slate-600 font-semibold shrink-0">{dq.series}</div>
                                     <div className="w-8 sm:w-16 md:w-20 text-center shrink-0">
                                         <span className="bg-slate-200 text-slate-700 px-1 sm:px-2 md:px-4 py-0.5 sm:py-1 md:py-1.5 rounded-md sm:rounded-lg font-mono font-bold">{dq.lane}</span>
@@ -2086,7 +2287,7 @@ function LiveScoreboard({ tournament, dqs, events, onLoadEvents, isOnline, onBac
                                {events.map((ev: any, idx: number) => (
                                    <tr key={ev.id} className={`border-b border-slate-100 ${idx % 2 === 0 ? 'bg-white' : 'bg-slate-50'}`}>
                                       <td className="p-3 sm:p-4 font-bold text-slate-800 w-10 sm:w-12">{ev.number}</td>
-                                      <td className="p-3 sm:p-4 font-semibold text-slate-700">{ev.name}</td>
+                                      <td className="p-3 sm:p-4 font-semibold text-slate-700"><span className="flex items-center gap-2">{ev.name}<CategoryBadge category={eventCategory(ev, tournament.sportType)} lang={lang} /></span></td>
                                       <td className="p-3 sm:p-4 text-right w-24 sm:w-32">
                                          {ev.resultUrl ? (
                                              <button onClick={() => setShowPdfUrl(ev.resultUrl)} className="bg-blue-600 hover:bg-blue-700 text-white px-2 sm:px-4 py-1.5 sm:py-2 rounded-lg font-bold text-[10px] sm:text-xs shadow-sm transition whitespace-nowrap">{t[lang].view_result}</button>
@@ -2188,8 +2389,10 @@ function LoginModal({ targetRole, onClose, onLogin, lang, t }: any) {
 function AdminPanel({ tournament, events, masterPinHash, onUpdateTournament, onAddEvent, onAddMultipleEvents, onEditEvent, onDeleteEvent, onResetTournament, lang, t }: any) {
   const [loading, setLoading] = useState(false);
   const [newEvent, setNewEvent] = useState({ number: '', name: '', totalSeries: '' });
+  const [newCategory, setNewCategory] = useState<EventCategory | ''>('');
+  const [categoryFilter, setCategoryFilter] = useState<'all' | EventCategory>('all');
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [editForm, setEditForm] = useState({ number: '', name: '', totalSeries: '', resultUrl: '' });
+  const [editForm, setEditForm] = useState({ number: '', name: '', totalSeries: '', resultUrl: '', category: 'renang' as EventCategory });
   const [linkModal, setLinkModal] = useState({ show: false, eventId: '', url: '', eventName: '' });
 
   const [pinForm, setPinForm] = useState({ admin: '', announcer: '', callroom: '' });
@@ -2212,7 +2415,15 @@ function AdminPanel({ tournament, events, masterPinHash, onUpdateTournament, onA
   const [showFinishConfirm, setShowFinishConfirm] = useState(false);
 
   const wrapAsync = async (fn: () => Promise<void>) => { setLoading(true); try { await fn(); } finally { setLoading(false); }};
-  const handleAddEvent = (e: React.FormEvent) => { e.preventDefault(); if(!newEvent.number) return; wrapAsync(async () => { await onAddEvent({ number: parseInt(newEvent.number), name: newEvent.name, totalSeries: parseInt(newEvent.totalSeries) }); setNewEvent({ number: '', name: '', totalSeries: '' }); }); };
+  const handleAddEvent = (e: React.FormEvent) => { e.preventDefault(); if(!newEvent.number) return; wrapAsync(async () => { await onAddEvent({ number: parseInt(newEvent.number), name: newEvent.name, totalSeries: parseInt(newEvent.totalSeries), category: newCategory || eventCategory({ name: newEvent.name }, tournament.sportType) }); setNewEvent({ number: '', name: '', totalSeries: '' }); setNewCategory(''); }); };
+
+  const categorizedEvents = events.map((ev: any) => ({ ...ev, category: eventCategory(ev, tournament.sportType) }));
+  const categoryCounts = {
+    all: categorizedEvents.length,
+    renang: categorizedEvents.filter((ev: any) => ev.category === 'renang').length,
+    selam: categorizedEvents.filter((ev: any) => ev.category === 'selam').length
+  };
+  const visibleEvents = categoryFilter === 'all' ? categorizedEvents : categorizedEvents.filter((ev: any) => ev.category === categoryFilter);
   
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -2286,7 +2497,7 @@ function AdminPanel({ tournament, events, masterPinHash, onUpdateTournament, onA
 
             if (!isNaN(heats) && Number.isInteger(heats) && heats >= 1) {
                 if (!eventsToAdd.find(e => e.number === evtNum)) {
-                    eventsToAdd.push({ number: evtNum, name: name, totalSeries: heats });
+                    eventsToAdd.push({ number: evtNum, name: name, totalSeries: heats, category: eventCategory({ name }, tournament.sportType) });
                 }
                 c = heatsCol; 
             }
@@ -2296,7 +2507,8 @@ function AdminPanel({ tournament, events, masterPinHash, onUpdateTournament, onA
         if (eventsToAdd.length > 0) {
           eventsToAdd.sort((a, b) => a.number - b.number);
           await onAddMultipleEvents(eventsToAdd);
-          alert(`Berhasil mengimpor ${eventsToAdd.length} acara dari Excel!`);
+          const selamCount = eventsToAdd.filter(e => e.category === 'selam').length;
+          alert(`Berhasil mengimpor ${eventsToAdd.length} acara dari Excel! (${eventsToAdd.length - selamCount} renang, ${selamCount} selam)`);
         } else {
           alert("Tidak ditemukan data acara yang valid atau tidak ada acara dengan seri minimal 1 di file Excel.");
         }
@@ -2491,10 +2703,28 @@ function AdminPanel({ tournament, events, masterPinHash, onUpdateTournament, onA
               </label>
             </div>
 
-            <form onSubmit={handleAddEvent} className="flex gap-2 mb-4 bg-slate-50 p-3 rounded-lg border border-slate-100">
+            <div className="flex flex-wrap items-center gap-2 mb-3">
+              <div className="inline-flex bg-slate-100 border border-slate-200 rounded-lg p-1" role="group" aria-label={t[lang].col_category}>
+                {(['all', 'renang', 'selam'] as const).map(k => (
+                  <button key={k} type="button" onClick={() => setCategoryFilter(k)} aria-pressed={categoryFilter === k}
+                    className={`min-h-[40px] px-3 rounded-md text-xs font-bold transition ${categoryFilter === k ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}>
+                    {k === 'all' ? t[lang].cat_all : k === 'renang' ? (lang === 'id' ? 'Renang' : 'Swim') : (lang === 'id' ? 'Selam' : 'Finswim')}
+                    <span className="ml-1.5 text-slate-400">{categoryCounts[k]}</span>
+                  </button>
+                ))}
+              </div>
+              <span className="text-[11px] text-slate-500">{t[lang].cat_hint}</span>
+            </div>
+
+            <form onSubmit={handleAddEvent} className="flex flex-wrap gap-2 mb-4 bg-slate-50 p-3 rounded-lg border border-slate-100">
                 <input type="number" placeholder={t[lang].col_no} value={newEvent.number} onChange={e => setNewEvent({...newEvent, number: e.target.value})} className="w-16 p-2 border rounded text-sm" />
                 <input type="text" placeholder={t[lang].event_name_placeholder} value={newEvent.name} onChange={e => setNewEvent({...newEvent, name: e.target.value})} className="flex-1 p-2 border rounded text-sm" />
                 <input type="number" placeholder={t[lang].col_series} value={newEvent.totalSeries} onChange={e => setNewEvent({...newEvent, totalSeries: e.target.value})} className="w-16 p-2 border rounded text-sm" />
+                <select value={newCategory} onChange={e => setNewCategory(e.target.value as EventCategory | '')} aria-label={t[lang].col_category} className="p-2 border rounded text-sm bg-white font-bold">
+                    <option value="">{t[lang].col_category}: Auto</option>
+                    <option value="renang">{lang === 'id' ? 'Renang' : 'Swim'}</option>
+                    <option value="selam">{lang === 'id' ? 'Selam' : 'Finswim'}</option>
+                </select>
                 <button className="bg-blue-600 text-white px-4 rounded font-bold hover:bg-blue-700 transition">{t[lang].btn_add}</button>
             </form>
             <div className="max-h-[500px] overflow-y-auto border rounded-lg">
@@ -2503,25 +2733,30 @@ function AdminPanel({ tournament, events, masterPinHash, onUpdateTournament, onA
                   <tr>
                     <th className="p-3">{t[lang].col_no}</th>
                     <th className="p-3">{t[lang].col_event_name}</th>
+                    <th className="p-3 text-center">{t[lang].col_category}</th>
                     <th className="p-3 text-center">{t[lang].col_series}</th>
                     <th className="p-3 text-center">{t[lang].col_results}</th>
                     <th className="p-3 text-right">{t[lang].col_action}</th>
                   </tr>
                 </thead>
                 <tbody>
-                    {events.map((ev: any) => (
+                    {visibleEvents.map((ev: any) => (
                     <tr key={ev.id} className="border-b last:border-0 hover:bg-slate-50">
                         {editingId === ev.id ? (
-                        <td colSpan={5} className="p-3 bg-blue-50/50">
+                        <td colSpan={6} className="p-3 bg-blue-50/50">
                             <div className="flex gap-2 mb-2">
                                 <input type="number" value={editForm.number} onChange={e => setEditForm({...editForm, number: e.target.value})} className="w-16 border rounded p-1.5 text-sm font-bold" />
                                 <input type="text" value={editForm.name} onChange={e => setEditForm({...editForm, name: e.target.value})} className="flex-1 border rounded p-1.5 text-sm" />
                                 <input type="number" value={editForm.totalSeries} onChange={e => setEditForm({...editForm, totalSeries: e.target.value})} className="w-16 border rounded p-1.5 text-sm text-center" />
+                                <select value={editForm.category} onChange={e => setEditForm({...editForm, category: e.target.value as EventCategory})} aria-label={t[lang].col_category} className="border rounded p-1.5 text-sm bg-white font-bold">
+                                    <option value="renang">{lang === 'id' ? 'Renang' : 'Swim'}</option>
+                                    <option value="selam">{lang === 'id' ? 'Selam' : 'Finswim'}</option>
+                                </select>
                             </div>
                             <div className="flex gap-2 items-center">
                                 <input type="text" value={editForm.resultUrl} onChange={e => setEditForm({...editForm, resultUrl: e.target.value})} placeholder={t[lang].google_drive_url} className="flex-1 border rounded p-1.5 text-xs bg-white" />
                                 <div className="flex gap-2 justify-end shrink-0">
-                                    <button onClick={() => wrapAsync(async() => { await onEditEvent(ev.id, { number: parseInt(editForm.number), name: editForm.name, totalSeries: parseInt(editForm.totalSeries), resultUrl: editForm.resultUrl }); setEditingId(null); })} className="bg-green-600 text-white px-3 py-1.5 rounded font-bold hover:bg-green-700 text-xs shadow-sm flex items-center gap-1"><Save size={14}/> {t[lang].btn_save}</button>
+                                    <button onClick={() => wrapAsync(async() => { await onEditEvent(ev.id, { number: parseInt(editForm.number), name: editForm.name, totalSeries: parseInt(editForm.totalSeries), resultUrl: editForm.resultUrl, category: editForm.category }); setEditingId(null); })} className="bg-green-600 text-white px-3 py-1.5 rounded font-bold hover:bg-green-700 text-xs shadow-sm flex items-center gap-1"><Save size={14}/> {t[lang].btn_save}</button>
                                     <button onClick={() => setEditingId(null)} className="bg-slate-200 text-slate-600 px-3 py-1.5 rounded font-bold hover:bg-slate-300 text-xs shadow-sm flex items-center gap-1"><X size={14}/> {t[lang].btn_cancel}</button>
                                 </div>
                             </div>
@@ -2533,6 +2768,7 @@ function AdminPanel({ tournament, events, masterPinHash, onUpdateTournament, onA
                                 {ev.name}
                                 {ev.resultUrl && <span className="ml-2 inline-block bg-blue-100 text-blue-700 text-[9px] px-2 py-0.5 rounded font-bold align-middle">{t[lang].results_available}</span>}
                             </td>
+                            <td className="p-3 text-center w-24"><CategoryBadge category={ev.category} lang={lang} /></td>
                             <td className="p-3 text-center w-16"><span className="bg-blue-50 text-blue-700 px-2 py-1 rounded font-bold">{ev.totalSeries}</span></td>
                             <td className="p-3 text-center">
                               {ev.resultUrl ? (
@@ -2543,14 +2779,14 @@ function AdminPanel({ tournament, events, masterPinHash, onUpdateTournament, onA
                             </td>
                             <td className="p-3 text-right whitespace-nowrap space-x-1">
                               <button onClick={() => setLinkModal({ show: true, eventId: ev.id, url: ev.resultUrl || '', eventName: `${ev.number}. ${ev.name}` })} className="bg-blue-50 text-blue-600 hover:bg-blue-100 p-1.5 rounded transition" title={t[lang].input_results_link}><FileText size={16}/></button>
-                              <button onClick={() => { setEditingId(ev.id); setEditForm({ number: ev.number, name: ev.name, totalSeries: ev.totalSeries, resultUrl: ev.resultUrl || '' }); }} className="text-slate-400 hover:text-blue-500 p-1.5 transition" title={t[lang].edit_info}><Edit2 size={16}/></button>
+                              <button onClick={() => { setEditingId(ev.id); setEditForm({ number: ev.number, name: ev.name, totalSeries: ev.totalSeries, resultUrl: ev.resultUrl || '', category: ev.category }); }} className="text-slate-400 hover:text-blue-500 p-1.5 transition" title={t[lang].edit_info}><Edit2 size={16}/></button>
                               <button onClick={() => { wrapAsync(async()=> await onDeleteEvent(ev.id)); }} className="text-slate-400 hover:text-red-500 p-1.5 transition" title="Hapus"><Trash2 size={16}/></button>
                             </td>
                         </>
                         )}
                     </tr>
                     ))}
-                    {events.length === 0 ? <tr><td colSpan={5} className="p-8 text-center text-slate-400 italic">{t[lang].no_events_added}</td></tr> : null}
+                    {visibleEvents.length === 0 ? <tr><td colSpan={6} className="p-8 text-center text-slate-400 italic">{t[lang].no_events_added}</td></tr> : null}
                 </tbody>
                 </table>
             </div>
@@ -2731,7 +2967,7 @@ function AnnouncerPanel({ tournament, events, dqs, updateLiveState, onAddDQ, onD
                     </div>
                 ) : activeEvent ? (
                 <>
-                    <div className="text-blue-400 text-xl sm:text-2xl font-bold uppercase tracking-widest mb-2">{t[lang].event} {activeEvent.number}</div>
+                    <div className="text-blue-400 text-xl sm:text-2xl font-bold uppercase tracking-widest mb-2 flex items-center justify-center gap-2">{t[lang].event} {activeEvent.number} <CategoryBadge category={eventCategory(activeEvent, tournament.sportType)} dark lang={lang} /></div>
                     
                     <div className="w-full flex items-center justify-center h-24 sm:h-32 mb-6 sm:mb-8">
                        <h1 className="text-3xl sm:text-5xl font-extrabold text-white leading-tight line-clamp-3 overflow-hidden text-balance">
