@@ -675,7 +675,10 @@ const PRESENCE_TTL_MS = 2 * 60 * 60 * 1000;
 // --- KATEGORI ACARA: RENANG vs SELAM (FINSWIMMING) ---
 // Nama acara satu-satunya sinyal yang tersedia, jadi kata kunci selam yang menentukan.
 // Fallback: sportType turnamen, sehingga lomba selam tetap benar walau nama acara tidak menyebut fin.
-const SELAM_PATTERN = /脚蹼|fin(s)?wimming|bi[- ]?fins|mono[- ]?fin|surface|apnea|snorkel|underwater|\bselam\b|\bfins\b/i;
+// PENTING: "Fins" saja bukan penanda selam. Di nomor renang, "Freestyle Fins"/"Backstroke Fins"/
+// "Kaki Kupu Fins Papan" adalah renang memakai kaki katak (alat bantu), bukan finswimming.
+// Selam ditandai nama khas: finswimming, bifin, monofin, surface, apnea, snorkel, underwater, selam.
+const SELAM_PATTERN = /脚蹼|fin\s?swimming|finswim|bi[- ]?fins?|mono[- ]?fins?|surface|apnea|snorkel(ing)?|underwater|\bselam\b/i;
 
 const detectEventCategory = (name?: string): EventCategory | null => (name && SELAM_PATTERN.test(name) ? 'selam' : null);
 
